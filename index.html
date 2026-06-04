@@ -1,0 +1,777 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GRID RUSH: COSMIC OVERDRIVE</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #000;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    overflow: hidden;
+  }
+  canvas {
+    display: block;
+    cursor: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+'use strict';
+
+// ─────────────────────────────────────────────
+//  CANVAS & SCALE
+// ─────────────────────────────────────────────
+const canvas = document.getElementById('gameCanvas');
+const ctx    = canvas.getContext('2d');
+const BASE_W = 480, BASE_H = 720;
+let scale = 1;
+
+function resize() {
+  scale = Math.min(window.innerWidth / BASE_W, window.innerHeight / BASE_H);
+  canvas.width  = Math.floor(BASE_W * scale);
+  canvas.height = Math.floor(BASE_H * scale);
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+}
+resize();
+window.addEventListener('resize', resize);
+
+// roundRect polyfill for older browsers
+if (!CanvasRenderingContext2D.prototype.roundRect) {
+  CanvasRenderingContext2D.prototype.roundRect = function(x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    this.beginPath();
+    this.moveTo(x + r, y);
+    this.arcTo(x + w, y,     x + w, y + h, r);
+    this.arcTo(x + w, y + h, x,     y + h, r);
+    this.arcTo(x,     y + h, x,     y,     r);
+    this.arcTo(x,     y,     x + w, y,     r);
+    this.closePath();
+    return this;
+  };
+}
+
+// ─────────────────────────────────────────────
+//  WEB AUDIO API  (zero external files)
+// ─────────────────────────────────────────────
+let audioCtx = null;
+function ensureAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+
+function sfxCollect(isOD) {
+  ensureAudio();
+  const t = audioCtx.currentTime;
+  const osc  = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.connect(gain); gain.connect(audioCtx.destination);
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(isOD ? 880 : 523, t);
+  osc.frequency.exponentialRampToValueAtTime(isOD ? 1760 : 1047, t + 0.13);
+  gain.gain.setValueAtTime(0.22, t);
+  gain.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+  osc.start(t); osc.stop(t + 0.22);
+}
+
+function sfxDeath() {
+  ensureAudio();
+  const dur  = 0.7;
+  const size = Math.floor(audioCtx.sampleRate * dur);
+  const buf  = audioCtx.createBuffer(1, size, audioCtx.sampleRate);
+  const d    = buf.getChannelData(0);
+  for (let i = 0; i < size; i++)
+    d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / size, 1.5);
+  const src  = audioCtx.createBufferSource();
+  const gain = audioCtx.createGain();
+  src.buffer = buf;
+  gain.gain.value = 0.55;
+  src.connect(gain); gain.connect(audioCtx.destination);
+  src.start();
+}
+
+function sfxOverdrive() {
+  ensureAudio();
+  const t = audioCtx.currentTime;
+  [0, 0.14, 0.28].forEach(delay => {
+    const osc  = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(880, t + delay);
+    osc.frequency.setValueAtTime(660, t + delay + 0.07);
+    gain.gain.setValueAtTime(0, t + delay);
+    gain.gain.linearRampToValueAtTime(0.14, t + delay + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + delay + 0.28);
+    osc.start(t + delay); osc.stop(t + delay + 0.3);
+  });
+}
+
+function sfxCloseCall() {
+  ensureAudio();
+  const t = audioCtx.currentTime;
+  const osc  = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.connect(gain); gain.connect(audioCtx.destination);
+  osc.type = 'triangle';
+  osc.frequency.setValueAtTime(330, t);
+  osc.frequency.exponentialRampToValueAtTime(165, t + 0.28);
+  gain.gain.setValueAtTime(0.12, t);
+  gain.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
+  osc.start(t); osc.stop(t + 0.3);
+}
+
+// ─────────────────────────────────────────────
+//  GAME STATE
+// ─────────────────────────────────────────────
+const S = { START: 0, PLAYING: 1, GAMEOVER: 2, WIN: 3 };
+let state     = S.START;
+let score     = 0;
+let highScore = 0;
+let overdrive = false;
+let frameCount = 0;
+
+// Screen shake
+let shakeDur = 0, shakeAmt = 0;
+function shake(amt, dur) {
+  shakeAmt = Math.max(shakeAmt, amt);
+  shakeDur = Math.max(shakeDur, dur);
+}
+function applyShake() {
+  if (shakeDur > 0) {
+    ctx.translate((Math.random() - 0.5) * shakeAmt, (Math.random() - 0.5) * shakeAmt);
+    shakeDur--;
+    shakeAmt *= 0.9;
+  }
+}
+
+// Hit-detection click rects
+let startBtn = null, retryBtn = null;
+
+// ─────────────────────────────────────────────
+//  PLAYER
+// ─────────────────────────────────────────────
+const player = { x: BASE_W / 2, y: BASE_H - 80, size: 20, speed: 6 };
+let mouseX = null;
+const keys = {};
+
+// ─────────────────────────────────────────────
+//  OBJECT POOLS
+// ─────────────────────────────────────────────
+let crystals   = [], enemies   = [];
+let particles  = [], floats    = [], stars = [];
+let crystalTimer = 0, enemyTimer = 0;
+
+// ─────────────────────────────────────────────
+//  STARS
+// ─────────────────────────────────────────────
+function initStars() {
+  stars = Array.from({ length: 80 }, () => ({
+    x: Math.random() * BASE_W,
+    y: Math.random() * BASE_H,
+    r: Math.random() * 1.4 + 0.3,
+    spd: Math.random() * 0.4 + 0.1,
+    a: Math.random() * 0.7 + 0.2
+  }));
+}
+function updateStars(spd) {
+  for (const s of stars) {
+    s.y += s.spd * spd;
+    if (s.y > BASE_H + 2) { s.y = -2; s.x = Math.random() * BASE_W; }
+  }
+}
+function drawStars() {
+  for (const s of stars) {
+    ctx.globalAlpha = s.a;
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ─────────────────────────────────────────────
+//  SCROLLING GRID
+// ─────────────────────────────────────────────
+function drawGrid(alpha) {
+  const sz  = 40;
+  const off = (frameCount * (overdrive ? 1.5 : 0.6)) % sz;
+  ctx.globalAlpha = alpha || (overdrive ? 0.08 : 0.04);
+  ctx.strokeStyle = overdrive ? '#ff00ff' : '#00ffff';
+  ctx.lineWidth = 0.5;
+  ctx.beginPath();
+  for (let y = -sz + off; y < BASE_H + sz; y += sz) { ctx.moveTo(0, y); ctx.lineTo(BASE_W, y); }
+  for (let x = 0; x < BASE_W; x += sz)              { ctx.moveTo(x, 0); ctx.lineTo(x, BASE_H); }
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+}
+
+// ─────────────────────────────────────────────
+//  PARTICLES
+// ─────────────────────────────────────────────
+function spawnParticles(x, y, n, color, spd) {
+  for (let i = 0; i < n; i++) {
+    const a = (Math.PI * 2 / n) * i + Math.random() * 0.9;
+    const v = spd * (0.5 + Math.random() * 0.8);
+    particles.push({
+      x, y,
+      vx: Math.cos(a) * v,
+      vy: Math.sin(a) * v - 1,
+      r: 2 + Math.random() * 3,
+      color,
+      life: 1,
+      decay: 0.024 + Math.random() * 0.02
+    });
+  }
+}
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy;
+    p.vy += 0.13;
+    p.vx *= 0.98;
+    p.r  *= 0.97;
+    p.life -= p.decay;
+    if (p.life <= 0 || p.r < 0.3) particles.splice(i, 1);
+  }
+}
+function drawParticles() {
+  for (const p of particles) {
+    ctx.globalAlpha = p.life;
+    ctx.fillStyle = p.color;
+    ctx.shadowBlur = 8; ctx.shadowColor = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+}
+
+// ─────────────────────────────────────────────
+//  FLOATING TEXTS
+// ─────────────────────────────────────────────
+function spawnFloat(x, y, text, color, size) {
+  floats.push({ x, y, text, color: color || '#ffff00', size: size || 16, life: 1, decay: 0.016, vy: -1.3 });
+}
+function updateFloats() {
+  for (let i = floats.length - 1; i >= 0; i--) {
+    const f = floats[i];
+    f.y += f.vy;
+    f.life -= f.decay;
+    if (f.life <= 0) floats.splice(i, 1);
+  }
+}
+function drawFloats() {
+  ctx.textAlign = 'center';
+  for (const f of floats) {
+    ctx.globalAlpha = f.life;
+    ctx.fillStyle = f.color;
+    ctx.shadowBlur = 14; ctx.shadowColor = f.color;
+    ctx.font = `bold ${f.size}px 'Courier New', monospace`;
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+}
+
+// ─────────────────────────────────────────────
+//  DRAW PRIMITIVES
+// ─────────────────────────────────────────────
+function drawTriangle(x, y, size, color, rot) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot || 0);
+  ctx.fillStyle = color;
+  ctx.shadowBlur = 18; ctx.shadowColor = color;
+  ctx.beginPath();
+  ctx.moveTo(0, -size);
+  ctx.lineTo(size * 0.866, size * 0.5);
+  ctx.lineTo(-size * 0.866, size * 0.5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawCrystal(x, y, r) {
+  const g = ctx.createRadialGradient(x - r * 0.3, y - r * 0.3, r * 0.08, x, y, r);
+  g.addColorStop(0,   '#fffbe0');
+  g.addColorStop(0.4, '#ffd700');
+  g.addColorStop(1,   'rgba(255,140,0,0)');
+  ctx.fillStyle = g;
+  ctx.shadowBlur = 18; ctx.shadowColor = '#ffd700';
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+}
+
+// ─────────────────────────────────────────────
+//  CRYSTALS
+// ─────────────────────────────────────────────
+function spawnCrystal() {
+  const pad = 28;
+  crystals.push({
+    x: pad + Math.random() * (BASE_W - pad * 2),
+    y: -15,
+    r: 9,
+    spd: 1.6 + Math.random() + (overdrive ? 1.4 : 0),
+    phase: Math.random() * Math.PI * 2
+  });
+}
+function updateCrystals() {
+  if (++crystalTimer >= (overdrive ? 38 : 58)) {
+    crystalTimer = 0;
+    spawnCrystal();
+    if (overdrive) spawnCrystal();
+  }
+  for (let i = crystals.length - 1; i >= 0; i--) {
+    const c = crystals[i];
+    c.y += c.spd;
+    c.r = 9 + Math.sin(frameCount * 0.12 + c.phase) * 1.5;
+    const dx = c.x - player.x, dy = c.y - player.y;
+    if (dx * dx + dy * dy < (c.r + player.size - 4) ** 2) {
+      const pts = overdrive ? 20 : 10;
+      score += pts;
+      spawnParticles(c.x, c.y, 16, '#ffd700', 5);
+      spawnParticles(c.x, c.y,  8, '#fffbe0', 3);
+      spawnFloat(c.x, c.y - 18, '+' + pts, '#ffd700', 14);
+      shake(3, 7);
+      sfxCollect(overdrive);
+      crystals.splice(i, 1);
+      if (!overdrive && score >= 2500) {
+        overdrive = true;
+        sfxOverdrive();
+        spawnFloat(BASE_W / 2, BASE_H / 2 - 20, '⚡  OVERDRIVE!  ⚡', '#ff00ff', 26);
+      }
+      if (score >= 5000) { setState(S.WIN); return; }
+      continue;
+    }
+    if (c.y > BASE_H + 20) crystals.splice(i, 1);
+  }
+}
+function drawCrystals() {
+  for (const c of crystals) drawCrystal(c.x, c.y, c.r);
+}
+
+// ─────────────────────────────────────────────
+//  ENEMIES
+// ─────────────────────────────────────────────
+const CLOSE_DIST = 72;
+function spawnEnemy() {
+  const pad = 28;
+  enemies.push({
+    x: pad + Math.random() * (BASE_W - pad * 2),
+    y: -22,
+    size: 13 + Math.random() * 8,
+    spd: 1.8 + Math.random() * 1.5 + (overdrive ? 2 : 0),
+    rot: 0,
+    rotSpd: (Math.random() - 0.5) * 0.1,
+    near: false
+  });
+}
+function updateEnemies() {
+  if (++enemyTimer >= (overdrive ? 52 : 76)) {
+    enemyTimer = 0;
+    spawnEnemy();
+  }
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    const e = enemies[i];
+    e.y += e.spd;
+    e.rot += e.rotSpd;
+    const dx = e.x - player.x, dy = e.y - player.y;
+    const dist2 = dx * dx + dy * dy;
+    // Collision
+    if (dist2 < (e.size + player.size - 6) ** 2) {
+      spawnParticles(player.x, player.y, 20, '#00ffff', 6);
+      spawnParticles(player.x, player.y, 12, '#ff4444', 5);
+      shake(14, 25);
+      sfxDeath();
+      setState(S.GAMEOVER);
+      return;
+    }
+    // Close call: enemy at player's y level and dangerously close but missed
+    if (!e.near && e.y > player.y - 40 && e.y < player.y + 55) {
+      if (dist2 < CLOSE_DIST * CLOSE_DIST) {
+        e.near = true;
+        spawnFloat(player.x, player.y - 44, 'CLOSE CALL!', '#ff9900', 15);
+        sfxCloseCall();
+      }
+    }
+    if (e.y > BASE_H + 32) enemies.splice(i, 1);
+  }
+}
+function drawEnemies() {
+  for (const e of enemies) drawTriangle(e.x, e.y, e.size, '#ff4444', e.rot);
+}
+
+// ─────────────────────────────────────────────
+//  PLAYER
+// ─────────────────────────────────────────────
+function updatePlayer() {
+  const spd = player.speed * (overdrive ? 1.3 : 1);
+  if (keys['ArrowLeft']  || keys['a'] || keys['A']) player.x -= spd;
+  if (keys['ArrowRight'] || keys['d'] || keys['D']) player.x += spd;
+  if (mouseX !== null) player.x += (mouseX - player.x) * 0.14;
+  player.x = Math.max(player.size + 6, Math.min(BASE_W - player.size - 6, player.x));
+}
+function drawPlayer() {
+  const color = overdrive ? '#ff00ff' : '#00ffff';
+  // Engine glow
+  const pulse = Math.sin(frameCount * 0.1) * 5;
+  const eg = ctx.createRadialGradient(player.x, player.y + player.size * 0.4, 0,
+                                       player.x, player.y + player.size * 0.4, player.size * 1.4);
+  eg.addColorStop(0, overdrive ? 'rgba(255,0,255,0.55)' : 'rgba(0,255,255,0.45)');
+  eg.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = eg;
+  ctx.beginPath();
+  ctx.arc(player.x, player.y + player.size * 0.4, player.size * 1.4 + pulse, 0, Math.PI * 2);
+  ctx.fill();
+  // Triangle
+  drawTriangle(player.x, player.y, player.size, color, 0);
+  // Center dot
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.arc(player.x, player.y, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+// ─────────────────────────────────────────────
+//  HUD
+// ─────────────────────────────────────────────
+function drawHUD() {
+  ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+  // Score
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 17px Courier New';
+  ctx.fillText('SCORE: ' + score, 12, 27);
+  ctx.fillStyle = '#555';
+  ctx.font = '12px Courier New';
+  ctx.fillText('BEST: ' + highScore, 12, 46);
+  // Progress bar toward 5000
+  const bx = BASE_W - 152, by = 16, bw = 140, bh = 7;
+  ctx.fillStyle = '#1a1a2e';
+  ctx.fillRect(bx - 1, by - 1, bw + 2, bh + 2);
+  const prog = Math.min(score / 5000, 1);
+  const barColor = overdrive ? `hsl(${300 + Math.sin(frameCount * 0.2) * 30},100%,62%)` : '#00ffff';
+  ctx.fillStyle = barColor;
+  ctx.shadowBlur = overdrive ? 10 : 0; ctx.shadowColor = barColor;
+  ctx.fillRect(bx, by, bw * prog, bh);
+  ctx.shadowBlur = 0;
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#444';
+  ctx.font = '10px Courier New';
+  ctx.fillText('5000', BASE_W - 10, by - 2);
+  // Overdrive label
+  if (overdrive) {
+    ctx.textAlign = 'center';
+    const sz = 13 + Math.sin(frameCount * 0.22) * 2;
+    ctx.fillStyle = '#ff00ff';
+    ctx.shadowBlur = 12; ctx.shadowColor = '#ff00ff';
+    ctx.font = 'bold ' + sz + 'px Courier New';
+    ctx.fillText('⚡ OVERDRIVE MODE ⚡', BASE_W / 2, 58);
+    ctx.shadowBlur = 0;
+  }
+  ctx.textAlign = 'left';
+}
+
+// ─────────────────────────────────────────────
+//  START SCREEN
+// ─────────────────────────────────────────────
+function drawStartScreen() {
+  ctx.fillStyle = '#000011';
+  ctx.fillRect(0, 0, BASE_W, BASE_H);
+  drawGrid(0.04);
+  drawStars();
+
+  ctx.textAlign = 'center';
+  // Title
+  ctx.shadowBlur = 35; ctx.shadowColor = '#00ffff';
+  ctx.fillStyle = '#00ffff';
+  ctx.font = 'bold 38px Courier New';
+  ctx.fillText('GRID RUSH', BASE_W / 2, 150);
+  ctx.shadowColor = '#ff00ff';
+  ctx.fillStyle = '#ff00ff';
+  ctx.font = 'bold 18px Courier New';
+  ctx.fillText('COSMIC OVERDRIVE', BASE_W / 2, 183);
+  ctx.shadowBlur = 0;
+
+  // Animated player preview
+  const pg = Math.sin(frameCount * 0.08) * 8;
+  drawTriangle(BASE_W / 2, 248 + pg, 22, '#00ffff', 0);
+
+  // Instructions panel
+  const bx = 48, by = 293, bw = BASE_W - 96, bh = 228;
+  ctx.fillStyle = 'rgba(0,255,255,0.04)';
+  ctx.strokeStyle = 'rgba(0,255,255,0.22)';
+  ctx.lineWidth = 1;
+  ctx.roundRect(bx, by, bw, bh, 8);
+  ctx.fill(); ctx.stroke();
+
+  const lines = [
+    { t: '— CÓMO JUGAR —',                    c: '#00ffff', b: true  },
+    { t: '',                                   c: '',        b: false },
+    { t: 'Muévete con Mouse  o  ← →',          c: '#ccffff', b: false },
+    { t: '',                                   c: '',        b: false },
+    { t: '●  Cristales dorados  →  +10 pts',   c: '#ffd700', b: false },
+    { t: '▲  Fragmentos rojos  →  ¡EVÍTALOS!', c: '#ff5555', b: false },
+    { t: '',                                   c: '',        b: false },
+    { t: '⚡  2500 pts  →  MODO OVERDRIVE',    c: '#ff00ff', b: false },
+    { t: '★  5000 pts  →  ¡VICTORIA!',         c: '#88ff88', b: false },
+  ];
+  lines.forEach((ln, i) => {
+    if (!ln.t) return;
+    ctx.fillStyle = ln.c;
+    ctx.font = (ln.b ? 'bold ' : '') + '12px Courier New';
+    ctx.fillText(ln.t, BASE_W / 2, by + 30 + i * 24);
+  });
+
+  // Start button
+  const sb = { x: BASE_W / 2 - 112, y: 548, w: 224, h: 50 };
+  startBtn = sb;
+  const pls = 0.88 + Math.sin(frameCount * 0.055) * 0.12;
+  ctx.globalAlpha = pls;
+  ctx.fillStyle = '#00ffff';
+  ctx.shadowBlur = 22; ctx.shadowColor = '#00ffff';
+  ctx.roundRect(sb.x, sb.y, sb.w, sb.h, 8);
+  ctx.fill(); ctx.shadowBlur = 0;
+  ctx.fillStyle = '#000';
+  ctx.font = 'bold 17px Courier New';
+  ctx.fillText('▶   INICIAR JUEGO', BASE_W / 2, sb.y + 32);
+  ctx.globalAlpha = 1;
+
+  ctx.fillStyle = '#383838';
+  ctx.font = '11px Courier New';
+  ctx.fillText('o presiona  ENTER', BASE_W / 2, 616);
+  if (highScore > 0) {
+    ctx.fillStyle = '#555';
+    ctx.font = '12px Courier New';
+    ctx.fillText('RÉCORD: ' + highScore, BASE_W / 2, 640);
+  }
+}
+
+// ─────────────────────────────────────────────
+//  GAME OVER SCREEN
+// ─────────────────────────────────────────────
+function drawGameOverScreen() {
+  ctx.fillStyle = 'rgba(0,0,0,0.74)';
+  ctx.fillRect(0, 0, BASE_W, BASE_H);
+  ctx.textAlign = 'center';
+  ctx.shadowBlur = 32; ctx.shadowColor = '#ff4444';
+  ctx.fillStyle = '#ff4444';
+  ctx.font = 'bold 44px Courier New';
+  ctx.fillText('GAME OVER', BASE_W / 2, 268);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#ccc';
+  ctx.font = '18px Courier New';
+  ctx.fillText('Puntaje: ' + score, BASE_W / 2, 314);
+  if (score > 0 && score === highScore) {
+    ctx.fillStyle = '#ffd700';
+    ctx.shadowBlur = 12; ctx.shadowColor = '#ffd700';
+    ctx.font = 'bold 15px Courier New';
+    ctx.fillText('✦  NUEVO RÉCORD  ✦', BASE_W / 2, 344);
+    ctx.shadowBlur = 0;
+  }
+  const rb = { x: BASE_W / 2 - 112, y: 390, w: 224, h: 50 };
+  retryBtn = rb;
+  ctx.fillStyle = '#991111';
+  ctx.shadowBlur = 16; ctx.shadowColor = '#ff4444';
+  ctx.roundRect(rb.x, rb.y, rb.w, rb.h, 8);
+  ctx.fill(); ctx.shadowBlur = 0;
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 17px Courier New';
+  ctx.fillText('↺   REINICIAR', BASE_W / 2, rb.y + 33);
+  ctx.fillStyle = '#383838';
+  ctx.font = '11px Courier New';
+  ctx.fillText('o presiona  ENTER', BASE_W / 2, 462);
+}
+
+// ─────────────────────────────────────────────
+//  WIN SCREEN
+// ─────────────────────────────────────────────
+function drawWinScreen() {
+  ctx.fillStyle = 'rgba(0,0,12,0.80)';
+  ctx.fillRect(0, 0, BASE_W, BASE_H);
+  ctx.textAlign = 'center';
+  const pulse = Math.sin(frameCount * 0.06) * 5;
+  ctx.shadowBlur = 42; ctx.shadowColor = '#ffd700';
+  ctx.fillStyle = '#ffd700';
+  ctx.font = 'bold ' + (40 + pulse) + 'px Courier New';
+  ctx.fillText('¡VICTORIA!', BASE_W / 2, 228);
+  ctx.shadowColor = '#ff00ff';
+  ctx.fillStyle = '#ff00ff';
+  ctx.font = 'bold 15px Courier New';
+  ctx.fillText('COSMIC OVERDRIVE MASTERED', BASE_W / 2, 263);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#ddd';
+  ctx.font = '18px Courier New';
+  ctx.fillText('Puntaje Final: ' + score, BASE_W / 2, 308);
+  if (score > 0 && score === highScore) {
+    ctx.fillStyle = '#ffd700';
+    ctx.shadowBlur = 12; ctx.shadowColor = '#ffd700';
+    ctx.font = 'bold 15px Courier New';
+    ctx.fillText('✦  NUEVO RÉCORD  ✦', BASE_W / 2, 337);
+    ctx.shadowBlur = 0;
+  }
+  const wb = { x: BASE_W / 2 - 122, y: 385, w: 244, h: 50 };
+  retryBtn = wb;
+  ctx.fillStyle = '#997700';
+  ctx.shadowBlur = 20; ctx.shadowColor = '#ffd700';
+  ctx.roundRect(wb.x, wb.y, wb.w, wb.h, 8);
+  ctx.fill(); ctx.shadowBlur = 0;
+  ctx.fillStyle = '#000';
+  ctx.font = 'bold 17px Courier New';
+  ctx.fillText('▶   JUGAR DE NUEVO', BASE_W / 2, wb.y + 33);
+  ctx.fillStyle = '#383838';
+  ctx.font = '11px Courier New';
+  ctx.fillText('o presiona  ENTER', BASE_W / 2, 458);
+}
+
+// ─────────────────────────────────────────────
+//  STATE MANAGEMENT
+// ─────────────────────────────────────────────
+function setState(s) {
+  if (s === S.GAMEOVER || s === S.WIN) {
+    if (score > highScore) highScore = score;
+  }
+  state = s;
+}
+
+function resetGame() {
+  score = 0; overdrive = false;
+  shakeDur = 0; shakeAmt = 0;
+  player.x = BASE_W / 2;
+  crystals = []; enemies = []; particles = []; floats = [];
+  crystalTimer = 0; enemyTimer = 0; frameCount = 0;
+  initStars();
+  state = S.PLAYING;
+}
+
+// ─────────────────────────────────────────────
+//  INPUT
+// ─────────────────────────────────────────────
+window.addEventListener('keydown', e => {
+  keys[e.key] = true;
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    ensureAudio();
+    if (state === S.START || state === S.GAMEOVER || state === S.WIN) resetGame();
+  }
+});
+window.addEventListener('keyup', e => { delete keys[e.key]; });
+
+canvas.addEventListener('mousemove', e => {
+  const r = canvas.getBoundingClientRect();
+  mouseX = (e.clientX - r.left) / scale;
+});
+canvas.addEventListener('mouseleave', () => { mouseX = null; });
+
+function handlePointer(cx, cy) {
+  ensureAudio();
+  if (state === S.START && startBtn) {
+    if (cx >= startBtn.x && cx <= startBtn.x + startBtn.w &&
+        cy >= startBtn.y && cy <= startBtn.y + startBtn.h) { resetGame(); return; }
+  }
+  if ((state === S.GAMEOVER || state === S.WIN) && retryBtn) {
+    if (cx >= retryBtn.x && cx <= retryBtn.x + retryBtn.w &&
+        cy >= retryBtn.y && cy <= retryBtn.y + retryBtn.h) { resetGame(); return; }
+  }
+}
+canvas.addEventListener('click', e => {
+  const r = canvas.getBoundingClientRect();
+  handlePointer((e.clientX - r.left) / scale, (e.clientY - r.top) / scale);
+});
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  const r = canvas.getBoundingClientRect();
+  handlePointer((e.touches[0].clientX - r.left) / scale, (e.touches[0].clientY - r.top) / scale);
+}, { passive: false });
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault();
+  const r = canvas.getBoundingClientRect();
+  mouseX = (e.touches[0].clientX - r.left) / scale;
+}, { passive: false });
+
+// ─────────────────────────────────────────────
+//  MAIN LOOP
+// ─────────────────────────────────────────────
+function loop() {
+  frameCount++;
+  ctx.save();
+  applyShake();
+  // Clear with slight overdrive tint
+  ctx.fillStyle = overdrive ? '#0a0005' : '#000011';
+  ctx.fillRect(-20, -20, BASE_W + 40, BASE_H + 40);
+
+  if (state === S.START) {
+    updateStars(1);
+    updateParticles();
+    // Gentle particle trail behind preview ship
+    if (frameCount % 3 === 0) {
+      spawnParticles(
+        BASE_W / 2 + (Math.random() - 0.5) * 10,
+        270 + Math.sin(frameCount * 0.08) * 8 + 15,
+        1, '#00ffff', 1.2
+      );
+    }
+    drawStartScreen();
+    drawParticles();
+    updateFloats(); drawFloats();
+
+  } else if (state === S.PLAYING) {
+    updateStars(overdrive ? 2.6 : 1);
+    drawGrid();
+    drawStars();
+    updatePlayer();
+    updateCrystals();
+    updateEnemies();
+    updateParticles();
+    updateFloats();
+    drawCrystals();
+    drawEnemies();
+    drawPlayer();
+    drawParticles();
+    drawFloats();
+    drawHUD();
+
+  } else if (state === S.GAMEOVER) {
+    drawGrid(0.04); drawStars();
+    updateParticles(); updateFloats();
+    drawParticles(); drawFloats();
+    drawGameOverScreen();
+
+  } else if (state === S.WIN) {
+    updateStars(2.2);
+    drawGrid(0.09); drawStars();
+    // Celebratory fountain
+    if (frameCount % 4 === 0) {
+      const colors = ['#ffd700', '#ff00ff', '#00ffff', '#ff8800', '#ffffff'];
+      spawnParticles(
+        Math.random() * BASE_W,
+        Math.random() * BASE_H * 0.45,
+        3, colors[Math.floor(Math.random() * colors.length)], 2.5
+      );
+    }
+    updateParticles(); drawParticles();
+    drawWinScreen();
+  }
+
+  ctx.restore();
+  requestAnimationFrame(loop);
+}
+
+// ─────────────────────────────────────────────
+//  BOOT
+// ─────────────────────────────────────────────
+initStars();
+loop();
+</script>
+</body>
+</html>
